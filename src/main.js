@@ -820,6 +820,15 @@ function updateTrayMenu() {
         saveSettings();
       },
     },
+    {
+      label: 'Quit when window is closed',
+      type: 'checkbox',
+      checked: !!settings.quitOnClose,
+      click: (item) => {
+        settings.quitOnClose = item.checked;
+        saveSettings();
+      },
+    },
     { type: 'separator' },
     ...(updater
       ? [
@@ -885,9 +894,10 @@ function createWindow() {
     ...(icon ? { icon } : {}),
   });
 
-  // Closing hides to the tray; real quit goes through the tray's Quit item.
+  // Closing hides to the tray (real quit goes through the tray's Quit item),
+  // unless "Quit when window is closed" is on: then closing quits the app.
   win.on('close', (e) => {
-    if (!isQuitting) {
+    if (!isQuitting && !settings.quitOnClose) {
       e.preventDefault();
       win.hide();
     }
@@ -1157,6 +1167,7 @@ if (!gotLock) {
     settings = loadSettings();
     if (typeof settings.autostart !== 'boolean') settings.autostart = true; // on by default
     if (typeof settings.startHidden !== 'boolean') settings.startHidden = false;
+    if (typeof settings.quitOnClose !== 'boolean') settings.quitOnClose = false;
     applyAutostart();
     saveSettings();
     createWindow();

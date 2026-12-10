@@ -62,8 +62,9 @@ automatically per account based on its URL.
   with your real name/email where detectable (best-effort; falls back to your
   label).
 - **System tray** — closing the window hides it to the tray (it keeps running for
-  notifications); quit from the tray menu. The tray also toggles **Start on login**
-  and **Start hidden in tray**.
+  notifications); quit from the tray menu. The tray also toggles **Start on login**,
+  **Start hidden in tray** and **Quit when window is closed** (off by default; when
+  on, the window's close button exits the app instead of hiding it).
 - **New-mail notifications** — the app reads every account's unread count and
   fires a native desktop notification when it rises. **Clicking the notification
   brings the window forward and switches to that account.** The wrapper raises
