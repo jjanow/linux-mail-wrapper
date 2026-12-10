@@ -525,6 +525,41 @@ const OUTLOOK_AD_CSS = `
   div:has(> div > div > [id^="owaadbar"]) { display: none !important; }
 `;
 
+// With the ad hosts blocked, Outlook renders fallbacks instead: an "Upgrade
+// Your Account" house ad in the message list and an "it looks like you're using
+// an ad blocker" panel in the banner column. This script hides those by content
+// and keeps doing so as Outlook re-renders.
+//  - Message list: a list item with an exact "Ad" label and no real message
+//    row (role=option) in it.
+//  - Banner column: walk up from an ad marker (Ad Choices icon, ad frame) to the
+//    narrow column that holds it.
+const OUTLOOK_AD_JS = `(() => {
+  if (window.__lmwAdHider) return;
+  window.__lmwAdHider = true;
+  const hide = (el) => { if (el && el.style.display !== 'none') el.style.setProperty('display', 'none', 'important'); };
+  const isAdLabel = (el) => /^(Ad|Sponsored)$/.test((el.textContent || '').trim()) && el.children.length === 0;
+  const sweep = () => {
+    for (const vp of document.querySelectorAll('[role="listbox"] [data-viewport-type]')) {
+      for (const item of vp.children) {
+        if (item.style.display === 'none' || item.querySelector('[role="option"]')) continue;
+        if (item.querySelector('#OwaContainer') || [...item.querySelectorAll('div,span')].some(isAdLabel)) hide(item);
+      }
+    }
+    for (const m of document.querySelectorAll('img[src*="/assets/ads/"], [id^="owaadbar"]')) {
+      let el = m;
+      while (el.parentElement && el.parentElement !== document.body && el.parentElement.getBoundingClientRect().width < 400) el = el.parentElement;
+      if (el.parentElement && el.parentElement !== document.body && !el.querySelector('[role="listbox"], [role="main"]')) hide(el);
+    }
+  };
+  let queued = false;
+  new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; try { sweep(); } catch (_) {} });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  sweep();
+})();`;
+
 // Third-party ad exchanges and trackers Outlook.com loads for its ads. Blocking
 // them saves bandwidth and tracking; the CSS above hides whatever still renders.
 const AD_HOST_RX =
@@ -624,7 +659,10 @@ function createAccountView(account) {
 
   if (isOutlookUrl(url)) {
     if (!adBlockedSessions.has(ses)) { adBlockedSessions.add(ses); blockAds(ses); }
-    wc.on('dom-ready', () => { wc.insertCSS(OUTLOOK_AD_CSS).catch(() => {}); });
+    wc.on('dom-ready', () => {
+      wc.insertCSS(OUTLOOK_AD_CSS).catch(() => {});
+      wc.executeJavaScript(OUTLOOK_AD_JS).catch(() => {});
+    });
   }
 
   wc.loadURL(url);
