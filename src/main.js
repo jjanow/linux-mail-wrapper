@@ -293,6 +293,7 @@ const ALLOWED_PERMISSIONS = new Set([
 ]);
 
 const configuredSessions = new Set();
+const adBlockedSessions = new Set();
 
 function configureSession(ses, url) {
   if (configuredSessions.has(ses)) return;
@@ -512,6 +513,39 @@ async function detectIdentity(entry) {
 }
 
 // ---------------------------------------------------------------------------
+// Ad removal (private build)
+// ---------------------------------------------------------------------------
+// Free Outlook.com shows a 160px banner column on the right (#owaadbar0) and a
+// fake "Ad" message at the top of the inbox (rendered inside #OwaContainer,
+// the ad SDK's container). Outlook's class names are obfuscated and change
+// between releases, so these rules key off the ad SDK's own ids instead.
+const OUTLOOK_AD_CSS = `
+  #OwaContainer, [id^="owaadbar"] { display: none !important; }
+  div:has(> #OwaContainer) { display: none !important; }
+  div:has(> div > div > [id^="owaadbar"]) { display: none !important; }
+`;
+
+// Third-party ad exchanges and trackers Outlook.com loads for its ads. Blocking
+// them saves bandwidth and tracking; the CSS above hides whatever still renders.
+const AD_HOST_RX =
+  /(^|\.)(adnxs\.com|amazon-adsystem\.com|casalemedia\.com|indexww\.com|adtrafficquality\.google|doubleclick\.net|googlesyndication\.com|googleadservices\.com|adsdkprod\.azureedge\.net|criteo\.com|criteo\.net|rubiconproject\.com|pubmatic\.com|openx\.net|taboola\.com|outbrain\.com|3lift\.com|adsrvr\.org|bidswitch\.net|sharethrough\.com|yieldmo\.com|smartadserver\.com)$/i;
+
+function isOutlookUrl(url) {
+  try {
+    return /(^|\.)(outlook\.live\.com|outlook\.office\.com|outlook\.office365\.com|outlook\.cloud\.microsoft)$/i
+      .test(new URL(url).hostname);
+  } catch (_) { return false; }
+}
+
+function blockAds(ses) {
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    let host = '';
+    try { host = new URL(details.url).hostname; } catch (_) { /* keep '' */ }
+    callback({ cancel: AD_HOST_RX.test(host) });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Build an account web view
 // ---------------------------------------------------------------------------
 function createAccountView(account) {
@@ -588,6 +622,11 @@ function createAccountView(account) {
   entry.timer = setInterval(refresh, 5000);
   wc.on('destroyed', () => { if (entry.timer) clearInterval(entry.timer); });
 
+  if (isOutlookUrl(url)) {
+    if (!adBlockedSessions.has(ses)) { adBlockedSessions.add(ses); blockAds(ses); }
+    wc.on('dom-ready', () => { wc.insertCSS(OUTLOOK_AD_CSS).catch(() => {}); });
+  }
+
   wc.loadURL(url);
 }
 
@@ -652,6 +691,10 @@ function updateTrayMenu() {
 
 // Auto-update (Linux: electron-updater, AppImage only). No-op in dev.
 function initUpdater() {
+  // Private build: never auto-update from upstream releases, which would replace
+  // this build (and its local fixes) with the stock app.
+  return;
+  // eslint-disable-next-line no-unreachable
   if (!app.isPackaged) return;
   try {
     ({ autoUpdater: updater } = require('electron-updater'));
