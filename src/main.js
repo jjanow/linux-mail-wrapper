@@ -18,6 +18,14 @@ const {
 
 const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.png');
 
+// Startup timing (LMW_TRACE=1): wall-clock ms plus ms since the process began,
+// for measuring launch and per-account load times.
+const TRACE = !!process.env.LMW_TRACE;
+function trace(msg) {
+  if (TRACE) console.log(`[lmw] ${Date.now()} +${Math.round(process.uptime() * 1000)}ms ${msg}`);
+}
+trace('main.js loaded');
+
 // ---------------------------------------------------------------------------
 // Config / constants
 // ---------------------------------------------------------------------------
@@ -30,6 +38,11 @@ const SERVICES = {
   custom:  { label: 'Custom URL', url: '' },
 };
 const DEFAULT_URL = SERVICES.m365.url;
+
+// Startup order: background accounts start loading this long after the active
+// account's page has loaded, or after the fallback delay if that takes longer.
+const BACKGROUND_LOAD_GAP_MS = 500;
+const BACKGROUND_LOAD_DELAY_MS = 4000;
 
 const RAIL_WIDTH = 64;    // standalone left sidebar (account switcher)
 const TOPBAR_HEIGHT = 40; // top title bar / toolbar across the full width
@@ -228,6 +241,13 @@ function saveSettings() {
   }
 }
 
+// Coalesce frequent saves (e.g. switching accounts) into one write.
+let saveSettingsTimer = null;
+function saveSettingsSoon() {
+  if (saveSettingsTimer) return;
+  saveSettingsTimer = setTimeout(() => { saveSettingsTimer = null; saveSettings(); }, 1000);
+}
+
 function autostartFile() {
   return path.join(app.getPath('home'), '.config', 'autostart', 'mail-linux-wrapper.desktop');
 }
@@ -345,20 +365,53 @@ function broadcast(channel, payload) {
 // show a count. Stacking them keeps every account live; the others are simply
 // covered by the active one.
 // ---------------------------------------------------------------------------
-function layout() {
-  if (!win) return;
+//
+// While the window is being resized, only the chrome and the account on screen
+// follow every step; the covered accounts catch up once resizing pauses, so
+// four webmail apps don't all re-lay out on every resize event.
+let layoutRestTimer = null;
+
+function bodyBounds() {
   const { width, height } = win.getContentBounds();
-  const bodyH = Math.max(0, height - TOPBAR_HEIGHT);
-  const bodyW = Math.max(0, width - RAIL_WIDTH);
-  if (topbar) topbar.setBounds({ x: 0, y: 0, width, height: TOPBAR_HEIGHT });
-  if (sidebar) sidebar.setBounds({ x: 0, y: TOPBAR_HEIGHT, width: RAIL_WIDTH, height: bodyH });
-  for (const entry of views.values()) {
+  return {
+    width,
+    height,
+    body: {
+      x: RAIL_WIDTH,
+      y: TOPBAR_HEIGHT,
+      width: Math.max(0, width - RAIL_WIDTH),
+      height: Math.max(0, height - TOPBAR_HEIGHT),
+    },
+  };
+}
+
+function layoutCoveredViews() {
+  layoutRestTimer = null;
+  if (!win) return;
+  const { body } = bodyBounds();
+  for (const [id, entry] of views) {
+    if (id === activeId) continue;
     entry.view.setVisible(true);
-    entry.view.setBounds({ x: RAIL_WIDTH, y: TOPBAR_HEIGHT, width: bodyW, height: bodyH });
+    entry.view.setBounds(body);
   }
-  // Raise the active account view above the rest (z-order follows add order).
+}
+
+function layout({ deferCovered = false } = {}) {
+  if (!win) return;
+  const { width, body } = bodyBounds();
+  if (topbar) topbar.setBounds({ x: 0, y: 0, width, height: TOPBAR_HEIGHT });
+  if (sidebar) sidebar.setBounds({ x: 0, y: TOPBAR_HEIGHT, width: RAIL_WIDTH, height: body.height });
   const act = activeId && views.get(activeId);
   if (act) {
+    act.view.setVisible(true);
+    act.view.setBounds(body);
+  }
+  if (layoutRestTimer) clearTimeout(layoutRestTimer);
+  if (deferCovered) layoutRestTimer = setTimeout(layoutCoveredViews, 150);
+  else layoutCoveredViews();
+  // Raise the active account view above the rest (z-order follows add order).
+  // A resize doesn't change the stacking, so it skips this.
+  if (act && !deferCovered) {
     win.contentView.removeChildView(act.view);
     win.contentView.addChildView(act.view);
   }
@@ -367,6 +420,11 @@ function layout() {
 function setActive(id) {
   if (!views.has(id)) return;
   activeId = id;
+  views.get(id).load();
+  if (settings.lastActive !== id) {
+    settings.lastActive = id;
+    saveSettingsSoon();
+  }
   layout();
   views.get(id).view.webContents.focus();
   broadcast('active-changed', id);
@@ -439,6 +497,7 @@ function setUnread(entry, next) {
       notifyNewMail(entry, next);
     }
   }
+  if (!entry.sawCount) trace(`${entry.account.name} first unread count (${next})`);
   entry.sawCount = true;
   if (next === prev) return;
   entry.unread = next;
@@ -451,7 +510,10 @@ async function scrapeUnread(entry) {
   if (wc.isDestroyed()) return;
   let count;
   try { count = await wc.executeJavaScript(UNREAD_JS, true); } catch (_) { return; }
-  if (typeof count === 'number') setUnread(entry, count);
+  if (typeof count === 'number') {
+    entry.lastScrape = Date.now();
+    setUnread(entry, count);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,19 +613,31 @@ const OUTLOOK_AD_JS = `(() => {
       if (el.parentElement && el.parentElement !== document.body && !el.querySelector('[role="listbox"], [role="main"]')) hide(el);
     }
   };
+  // Outlook mutates the DOM constantly; sweep at most every 250 ms rather than
+  // every frame (the sweep measures layout). The CSS rules cover the main ads
+  // instantly; this only catches the fallbacks.
   let queued = false;
   new MutationObserver(() => {
     if (queued) return;
     queued = true;
-    requestAnimationFrame(() => { queued = false; try { sweep(); } catch (_) {} });
+    setTimeout(() => { queued = false; try { sweep(); } catch (_) {} }, 250);
   }).observe(document.documentElement, { childList: true, subtree: true });
   sweep();
 })();`;
 
 // Third-party ad exchanges and trackers Outlook.com loads for its ads. Blocking
 // them saves bandwidth and tracking; the CSS above hides whatever still renders.
-const AD_HOST_RX =
-  /(^|\.)(adnxs\.com|amazon-adsystem\.com|casalemedia\.com|indexww\.com|adtrafficquality\.google|doubleclick\.net|googlesyndication\.com|googleadservices\.com|adsdkprod\.azureedge\.net|criteo\.com|criteo\.net|rubiconproject\.com|pubmatic\.com|openx\.net|taboola\.com|outbrain\.com|3lift\.com|adsrvr\.org|bidswitch\.net|sharethrough\.com|yieldmo\.com|smartadserver\.com)$/i;
+const AD_HOSTS = [
+  'adnxs.com', 'amazon-adsystem.com', 'casalemedia.com', 'indexww.com',
+  'adtrafficquality.google', 'doubleclick.net', 'googlesyndication.com',
+  'googleadservices.com', 'adsdkprod.azureedge.net', 'criteo.com', 'criteo.net',
+  'rubiconproject.com', 'pubmatic.com', 'openx.net', 'taboola.com', 'outbrain.com',
+  '3lift.com', 'adsrvr.org', 'bidswitch.net', 'sharethrough.com', 'yieldmo.com',
+  'smartadserver.com',
+];
+// Match patterns for the host and its subdomains. Filtering in Chromium means
+// only ad requests reach the main process; Outlook's own traffic never does.
+const AD_URL_PATTERNS = AD_HOSTS.flatMap((h) => [`*://${h}/*`, `*://*.${h}/*`]);
 
 function isOutlookUrl(url) {
   try {
@@ -573,17 +647,15 @@ function isOutlookUrl(url) {
 }
 
 function blockAds(ses) {
-  ses.webRequest.onBeforeRequest((details, callback) => {
-    let host = '';
-    try { host = new URL(details.url).hostname; } catch (_) { /* keep '' */ }
-    callback({ cancel: AD_HOST_RX.test(host) });
+  ses.webRequest.onBeforeRequest({ urls: AD_URL_PATTERNS }, (_details, callback) => {
+    callback({ cancel: true });
   });
 }
 
 // ---------------------------------------------------------------------------
 // Build an account web view
 // ---------------------------------------------------------------------------
-function createAccountView(account) {
+function createAccountView(account, { deferLoad = false } = {}) {
   const partition = `persist:${account.id}`;
   const ses = session.fromPartition(partition);
 
@@ -645,16 +717,28 @@ function createAccountView(account) {
     try { child.webContents.setUserAgent(uaForUrl(url)); } catch (_) { /* noop */ }
   });
 
-  const entry = { account, view, unread: 0, timer: null };
+  const entry = { account, view, unread: 0, timer: null, loaded: false, load: null };
   views.set(account.id, entry);
   win.contentView.addChildView(view);
 
   // Once loaded, detect the signed-in identity and read the unread count; then
   // keep both refreshing — sign-in completes asynchronously, and new mail / the
-  // user reading mail changes the count over time.
-  const refresh = () => { detectIdentity(entry); scrapeUnread(entry); };
-  wc.on('did-finish-load', refresh);
-  entry.timer = setInterval(refresh, 5000);
+  // user reading mail changes the count over time. The timer ticks every
+  // second: until the page shows a count (webmail renders its folder list well
+  // after the load event), it checks every tick so badges appear promptly; after
+  // that every 5 s. Identity rarely changes, so once known it is rechecked only
+  // every minute.
+  let ticks = 0;
+  let pageCounted = false;
+  const refresh = async () => {
+    const t = ticks++;
+    if (!entry.account.email ? t % 5 === 0 : t % 60 === 0) detectIdentity(entry);
+    if (pageCounted && t % 5 !== 0) return;
+    const before = entry.lastScrape;
+    await scrapeUnread(entry);
+    if (entry.lastScrape !== before) pageCounted = true;
+  };
+  wc.on('did-finish-load', () => { ticks = 0; pageCounted = false; refresh(); });
   wc.on('destroyed', () => { if (entry.timer) clearInterval(entry.timer); });
 
   if (isOutlookUrl(url)) {
@@ -665,7 +749,29 @@ function createAccountView(account) {
     });
   }
 
-  wc.loadURL(url);
+  if (TRACE) {
+    const tag = account.name;
+    wc.on('dom-ready', () => trace(`${tag} dom-ready`));
+    wc.on('did-finish-load', () => trace(`${tag} did-finish-load`));
+  }
+  // The view exists (and holds its place in the stack) right away; the page
+  // itself can be loaded later so the account on screen gets the CPU and
+  // network first at startup (see loadBackgroundAccounts).
+  entry.load = () => {
+    if (entry.loaded || wc.isDestroyed()) return;
+    entry.loaded = true;
+    entry.timer = setInterval(refresh, 1000);
+    if (TRACE) trace(`${account.name} loadURL`);
+    wc.loadURL(url);
+  };
+  if (!deferLoad) entry.load();
+  return entry;
+}
+
+// Start loading every account page not loaded yet (the background accounts
+// held back at startup). Safe to call more than once.
+function loadBackgroundAccounts() {
+  for (const entry of views.values()) entry.load();
 }
 
 // ---------------------------------------------------------------------------
@@ -815,9 +921,21 @@ function createWindow() {
   topbar.webContents.on('did-finish-load', primeChrome);
   sidebar.webContents.on('did-finish-load', primeChrome);
 
+  // Open on the account used last, and load it first: the others are held
+  // back until its page has loaded (or a few seconds pass), so the account on
+  // screen doesn't compete with three other webmail apps for CPU and network.
   accounts = loadAccounts();
-  for (const account of accounts) createAccountView(account);
-  if (accounts.length) setActive(accounts[0].id);
+  const first = accounts.find((a) => a.id === settings.lastActive) || accounts[0];
+  for (const account of accounts) createAccountView(account, { deferLoad: account !== first });
+  if (first) {
+    setActive(first.id);
+    const firstWc = views.get(first.id).view.webContents;
+    const fallback = setTimeout(loadBackgroundAccounts, BACKGROUND_LOAD_DELAY_MS);
+    firstWc.once('did-finish-load', () => {
+      clearTimeout(fallback);
+      setTimeout(loadBackgroundAccounts, BACKGROUND_LOAD_GAP_MS);
+    });
+  }
 
   // Maximize/unmaximize don't reliably fire 'resize' on Linux, so relayout
   // explicitly here too — otherwise the bars/views keep their old bounds (e.g.
@@ -837,7 +955,7 @@ function createWindow() {
   buildTray();
 
   layout();
-  win.on('resize', layout);
+  win.on('resize', () => layout({ deferCovered: true }));
 }
 
 // IPC from the chrome views (top bar + sidebar)
@@ -1024,9 +1142,17 @@ if (!gotLock) {
     }
   });
 
-  app.on('before-quit', () => { isQuitting = true; });
+  app.on('before-quit', () => {
+    isQuitting = true;
+    if (saveSettingsTimer) { clearTimeout(saveSettingsTimer); saveSettingsTimer = null; saveSettings(); }
+  });
 
   app.whenReady().then(() => {
+    trace('app ready');
+    // Benchmark runs: quit on their own after LMW_TRACE_QUIT_MS.
+    if (TRACE && process.env.LMW_TRACE_QUIT_MS) {
+      setTimeout(() => { isQuitting = true; app.quit(); }, Number(process.env.LMW_TRACE_QUIT_MS));
+    }
     Menu.setApplicationMenu(null); // no Electron file menu / accelerators
     settings = loadSettings();
     if (typeof settings.autostart !== 'boolean') settings.autostart = true; // on by default
